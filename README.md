@@ -54,7 +54,6 @@ Contributions are welcome! If you'd like to contribute to this project, please f
 ## License
 
 This project is licensed under the MIT License.
-You can copy and paste this raw markdown into your README file.
 
 
 
