@@ -51,6 +51,26 @@ Contributions are welcome! If you'd like to contribute to this project, please f
 5. Push your changes to your forked repository.
 6. Submit a pull request to the main repository.
 
+
+---
+
+## Citation
+
+If you use this repository, code, or dataset in your research, please cite:
+
+```bibtex
+@article{artcognition2026,
+  title={ArtCognition: A Multimodal AI Framework for Affective State Sensing from Visual and Kinematic Drawing Cues},
+  author={Binaei-Haghighi, Behrad and others},
+  journal={arXiv preprint arXiv:2601.04297},
+  year={2026}
+}
+```
+
+Paper link: [https://arxiv.org/abs/2601.04297](https://arxiv.org/abs/2601.04297)
+
+---
+
 ## License
 
 This project is licensed under the MIT License.
