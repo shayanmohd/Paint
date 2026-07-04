@@ -1,13 +1,18 @@
 import "./App.css";
 import { tools as tool, colorPlatte as colorsList } from "./bin/data";
-import { useState, useEffect, useLayoutEffect } from "react";
-import { PointEvent, Tool } from "./interfaces/types";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import { PointEvent, Tool, Layer } from "./interfaces/types";
 import { useDrawVariables } from "./helpers/useDrawVariables";
 import { useDrawShapes } from "./helpers/useDrawShapes";
 import Capitalize from "./utils/Capitalize";
 import JSZip from "jszip";
 import { saveAs } from "file-saver";
 import axios from "axios";
+
+type Rect = { x: number; y: number; w: number; h: number };
+type HandleName = "tl" | "tr" | "bl" | "br";
+type SelectMode = "none" | "selecting" | "selected" | "resizing" | "moving";
+type HistoryEntry = { layerId: string; data: ImageData };
 
 declare global {
   interface ScreenOrientation {
@@ -34,6 +39,7 @@ function App() {
   const [startPoint, setStartPoint] = useState<PointEvent | undefined>();
   const [colorPlatte, setColorPlatte] = useState<string[]>([]);
   const [cursorStyle, setCursorStyle] = useState<string>("/tools/brush.svg");
+  const [hoverCursor, setHoverCursor] = useState<string>("");
 
   const [brushColor, setBrushColor] = useState<string>("#000");
   const [bucketColor, setBucketColor] = useState<string>("#000");
@@ -48,9 +54,30 @@ function App() {
   const { canvas, ctx, snapShot } = useDrawVariables();
   const currentSize = selectTool === "eraser" ? eraserSize : brushSize;
 
+  // --- layers ---
+  const displayCtx = useRef<CanvasRenderingContext2D | null>(null);
+  const layersRef = useRef<Layer[]>([]);
+  const [layers, setLayers] = useState<Layer[]>([]);
+  const [activeLayerId, setActiveLayerId] = useState<string>("");
+  const layerCounter = useRef(1);
+
+  // --- smudge ---
+  const smudgeBrush = useRef<HTMLCanvasElement | null>(null);
+  const smudgeLast = useRef<{ x: number; y: number } | null>(null);
+
+  // --- selection ---
+  const selectMode = useRef<SelectMode>("none");
+  const selectionRect = useRef<Rect | null>(null);
+  const selectionImage = useRef<HTMLCanvasElement | null>(null);
+  const selectionLayerId = useRef<string>("");
+  const selectionPreSnapshot = useRef<ImageData | null>(null);
+  const resizeHandle = useRef<HandleName | null>(null);
+  const dragOffset = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const HANDLE_SIZE = 10 * (window.devicePixelRatio || 1);
+
   // --- undo/redo stacks ---
-  const [undoStack, setUndoStack] = useState<ImageData[]>([]);
-  const [redoStack, setRedoStack] = useState<ImageData[]>([]);
+  const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
 
   const activeColor = selectTool === "bucket" ? bucketColor : brushColor;
 
@@ -109,7 +136,134 @@ function App() {
     };
   }, []);
 
-  // Setup canvas size, context and push initial snapshot into undoStack
+  // ---------------------------
+  // Layer helpers
+  // ---------------------------
+  const createLayer = (name: string): Layer => {
+    const c = document.createElement("canvas");
+    c.width = canvas.current!.width;
+    c.height = canvas.current!.height;
+    const lctx = c.getContext("2d")!;
+    lctx.lineJoin = "round";
+    lctx.lineCap = "round";
+    return { id: crypto.randomUUID(), name, canvas: c, ctx: lctx };
+  };
+
+  const getActiveLayer = () =>
+    layersRef.current.find((l) => l.id === activeLayerId);
+
+  const compositeLayers = () => {
+    if (!displayCtx.current || !canvas.current) return;
+    const dctx = displayCtx.current;
+    dctx.save();
+    dctx.globalAlpha = 1;
+    dctx.fillStyle = "white";
+    dctx.fillRect(0, 0, canvas.current.width, canvas.current.height);
+    for (const layer of layersRef.current) {
+      dctx.drawImage(layer.canvas, 0, 0);
+    }
+    dctx.restore();
+  };
+
+  const drawSelectionOverlay = () => {
+    if (!displayCtx.current) return;
+    const r = selectionRect.current;
+    if (!r) return;
+    const dctx = displayCtx.current;
+    dctx.save();
+    // floating image (if captured)
+    if (selectionImage.current && selectMode.current !== "selecting") {
+      dctx.drawImage(selectionImage.current, r.x, r.y, r.w, r.h);
+    }
+    // dashed marquee
+    dctx.lineWidth = 1;
+    dctx.setLineDash([6, 4]);
+    dctx.strokeStyle = "#000";
+    dctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w, r.h);
+    dctx.setLineDash([]);
+    // corner handles
+    if (selectMode.current !== "selecting" && selectMode.current !== "none") {
+      const hs = HANDLE_SIZE;
+      const corners = getHandleRects(r);
+      dctx.fillStyle = "#fff";
+      dctx.strokeStyle = "#000";
+      for (const key of Object.keys(corners) as HandleName[]) {
+        const c = corners[key];
+        dctx.fillRect(c.x, c.y, hs, hs);
+        dctx.strokeRect(c.x + 0.5, c.y + 0.5, hs, hs);
+      }
+    }
+    dctx.restore();
+  };
+
+  const getHandleRects = (r: Rect): Record<HandleName, Rect> => {
+    const hs = HANDLE_SIZE;
+    return {
+      tl: { x: r.x - hs / 2, y: r.y - hs / 2, w: hs, h: hs },
+      tr: { x: r.x + r.w - hs / 2, y: r.y - hs / 2, w: hs, h: hs },
+      bl: { x: r.x - hs / 2, y: r.y + r.h - hs / 2, w: hs, h: hs },
+      br: { x: r.x + r.w - hs / 2, y: r.y + r.h - hs / 2, w: hs, h: hs },
+    };
+  };
+
+  const hitTestHandle = (px: number, py: number): HandleName | null => {
+    const r = selectionRect.current;
+    if (!r) return null;
+    const handles = getHandleRects(r);
+    for (const key of Object.keys(handles) as HandleName[]) {
+      const h = handles[key];
+      if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+        return key;
+    }
+    return null;
+  };
+
+  const render = () => {
+    compositeLayers();
+    drawSelectionOverlay();
+  };
+
+  const commitSelection = () => {
+    if (
+      !selectionImage.current ||
+      !selectionRect.current ||
+      selectMode.current === "none" ||
+      selectMode.current === "selecting"
+    ) {
+      selectMode.current = "none";
+      selectionRect.current = null;
+      selectionImage.current = null;
+      selectionPreSnapshot.current = null;
+      return;
+    }
+    const layer = layersRef.current.find((l) => l.id === selectionLayerId.current);
+    if (layer) {
+      const r = selectionRect.current;
+      layer.ctx.drawImage(selectionImage.current, r.x, r.y, r.w, r.h);
+      saveState(layer.id);
+    }
+    selectMode.current = "none";
+    selectionRect.current = null;
+    selectionImage.current = null;
+    selectionPreSnapshot.current = null;
+    render();
+  };
+
+  const cancelSelection = () => {
+    const layer = layersRef.current.find(
+      (l) => l.id === selectionLayerId.current
+    );
+    if (layer && selectionPreSnapshot.current) {
+      layer.ctx.putImageData(selectionPreSnapshot.current, 0, 0);
+    }
+    selectMode.current = "none";
+    selectionRect.current = null;
+    selectionImage.current = null;
+    selectionPreSnapshot.current = null;
+    render();
+  };
+
+  // Setup display canvas, create initial layer, push initial snapshot
   useLayoutEffect(() => {
     if (!canvas.current) return;
     const ratio = window.devicePixelRatio || 1;
@@ -118,33 +272,80 @@ function App() {
     canvas.current.width = width * ratio;
     canvas.current.height = height * ratio;
 
-    ctx.current = canvas.current.getContext("2d");
-    if (ctx.current) {
-      ctx.current.fillStyle = "white";
-      ctx.current.fillRect(0, 0, canvas.current.width, canvas.current.height);
+    displayCtx.current = canvas.current.getContext("2d");
 
-      ctx.current.lineJoin = "round";
-      ctx.current.lineCap = "round";
+    if (layersRef.current.length === 0) {
+      const base = createLayer("Layer 1");
+      layersRef.current = [base];
+      setLayers([base]);
+      setActiveLayerId(base.id);
+      ctx.current = base.ctx;
 
-      // push initial (empty) snapshot only if undoStack is empty
       try {
-        const initial = ctx.current.getImageData(
+        const initial = base.ctx.getImageData(
           0,
           0,
-          canvas.current.width,
-          canvas.current.height
+          base.canvas.width,
+          base.canvas.height
         );
-        setUndoStack((prev) => (prev.length === 0 ? [initial] : prev));
+        setUndoStack((prev) =>
+          prev.length === 0 ? [{ layerId: base.id, data: initial }] : prev
+        );
       } catch (err) {
-        // getImageData might fail in some contexts — ignore safely
         console.warn("Couldn't capture initial canvas snapshot:", err);
       }
     }
+    compositeLayers();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvas]);
 
+  // keep ctx.current pointing at the active layer so useDrawShapes operates on it
+  useEffect(() => {
+    const layer = layersRef.current.find((l) => l.id === activeLayerId);
+    if (layer) ctx.current = layer.ctx;
+  }, [activeLayerId, layers, ctx]);
+
+  const addLayer = () => {
+    if (!canvas.current) return;
+    commitSelection();
+    layerCounter.current += 1;
+    const layer = createLayer(`Layer ${layerCounter.current}`);
+    layersRef.current = [...layersRef.current, layer];
+    setLayers(layersRef.current);
+    setActiveLayerId(layer.id);
+    try {
+      const initial = layer.ctx.getImageData(
+        0,
+        0,
+        layer.canvas.width,
+        layer.canvas.height
+      );
+      setUndoStack((prev) => [...prev, { layerId: layer.id, data: initial }]);
+      setRedoStack([]);
+    } catch (err) {
+      console.warn("addLayer snapshot failed:", err);
+    }
+    render();
+  };
+
+  const moveLayer = (id: string, dir: -1 | 1) => {
+    commitSelection();
+    const idx = layersRef.current.findIndex((l) => l.id === id);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= layersRef.current.length) return;
+    const next = [...layersRef.current];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    layersRef.current = next;
+    setLayers(next);
+    render();
+  };
+
   const onSelectTool = (name: string) => {
+    if (selectTool === "select" && name.toLowerCase() !== "select") {
+      commitSelection();
+    }
     setSelectTool(name.toLowerCase());
+    setHoverCursor("");
     if (name.toLowerCase() === "brush") setCursorStyle("/tools/brush.svg");
     else if (name.toLowerCase() === "eraser") setCursorStyle("/eraser.svg");
     else if (name.toLowerCase() === "bucket") setCursorStyle("/bucket.svg");
@@ -261,16 +462,18 @@ function App() {
   // ---------------------------
   // Undo/Redo helpers
   // ---------------------------
-  const saveState = () => {
-    if (!ctx.current || !canvas.current) return;
+  const saveState = (layerId?: string) => {
+    const id = layerId ?? activeLayerId;
+    const layer = layersRef.current.find((l) => l.id === id);
+    if (!layer) return;
     try {
-      const snapshot = ctx.current.getImageData(
+      const snapshot = layer.ctx.getImageData(
         0,
         0,
-        canvas.current.width,
-        canvas.current.height
+        layer.canvas.width,
+        layer.canvas.height
       );
-      setUndoStack((prev) => [...prev, snapshot]);
+      setUndoStack((prev) => [...prev, { layerId: id, data: snapshot }]);
       // new action invalidates redo history
       setRedoStack([]);
     } catch (err) {
@@ -278,18 +481,42 @@ function App() {
     }
   };
 
+  const findPrevStateForLayer = (
+    stack: HistoryEntry[],
+    layerId: string,
+    beforeIndex: number
+  ) => {
+    for (let i = beforeIndex - 1; i >= 0; i--) {
+      if (stack[i].layerId === layerId) return stack[i].data;
+    }
+    return null;
+  };
+
   const handleUndo = () => {
-    if (!ctx.current || !canvas.current) return;
+    // If a selection is currently floating, undo just cancels it
+    if (selectionImage.current && selectMode.current !== "selecting") {
+      cancelSelection();
+      return;
+    }
     if (undoStack.length <= 1) return;
 
     const currentState = undoStack[undoStack.length - 1];
-    const previousState = undoStack[undoStack.length - 2];
+    const previousState = findPrevStateForLayer(
+      undoStack,
+      currentState.layerId,
+      undoStack.length - 1
+    );
 
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev, currentState]);
 
     try {
-      ctx.current.putImageData(previousState, 0, 0);
+      const layer = layersRef.current.find((l) => l.id === currentState.layerId);
+      if (layer) {
+        if (previousState) layer.ctx.putImageData(previousState, 0, 0);
+        else layer.ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
+      }
+      render();
     } catch (err) {
       console.warn("handleUndo putImageData failed:", err);
     }
@@ -314,7 +541,11 @@ function App() {
 
 
   const handleRedo = () => {
-    if (!ctx.current || !canvas.current) return;
+    // Floating selection must be dropped first; committing would clear the
+    // redo stack via saveState, so cancel (restore pre-selection pixels).
+    if (selectionImage.current && selectMode.current !== "selecting") {
+      cancelSelection();
+    }
     if (redoStack.length === 0) return;
 
     const nextState = redoStack[redoStack.length - 1];
@@ -323,7 +554,9 @@ function App() {
     setUndoStack((prev) => [...prev, nextState]);
 
     try {
-      ctx.current.putImageData(nextState, 0, 0);
+      const layer = layersRef.current.find((l) => l.id === nextState.layerId);
+      if (layer) layer.ctx.putImageData(nextState.data, 0, 0);
+      render();
     } catch (err) {
       console.warn("handleRedo putImageData failed:", err);
     }
@@ -347,34 +580,109 @@ function App() {
   };
 
   // ---------------------------
+  // Smudge helpers
+  // ---------------------------
+  const smudgePickup = (layer: Layer, x: number, y: number, size: number) => {
+    const brush = smudgeBrush.current!;
+    const bctx = brush.getContext("2d")!;
+    bctx.clearRect(0, 0, size, size);
+    bctx.drawImage(
+      layer.canvas,
+      x - size / 2,
+      y - size / 2,
+      size,
+      size,
+      0,
+      0,
+      size,
+      size
+    );
+  };
+
+  const smudgeStep = (layer: Layer, x: number, y: number, size: number) => {
+    const lctx = layer.ctx;
+    lctx.save();
+    lctx.beginPath();
+    lctx.arc(x, y, size / 2, 0, Math.PI * 2);
+    lctx.clip();
+    lctx.globalAlpha = opacity;
+    lctx.drawImage(smudgeBrush.current!, x - size / 2, y - size / 2);
+    lctx.restore();
+    smudgePickup(layer, x, y, size);
+  };
+
+  // ---------------------------
   // Pointer Handlers
   // ---------------------------
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     (e.target as HTMLCanvasElement).setPointerCapture(e.pointerId);
-    if (!ctx.current || !canvas.current) return;
+    const activeLayer = getActiveLayer();
+    if (!ctx.current || !canvas.current || !activeLayer) return;
 
-    // For bucket: perform fill immediately on down
+    const coords = getCanvasCoords(e);
+
+    // ----- Selection tool -----
+    if (selectTool === "select") {
+      if (selectMode.current === "selected") {
+        const handle = hitTestHandle(coords.x, coords.y);
+        if (handle) {
+          selectMode.current = "resizing";
+          resizeHandle.current = handle;
+          setIsDrawing(true);
+          return;
+        }
+        const r = selectionRect.current;
+        if (
+          r &&
+          coords.x >= r.x &&
+          coords.x <= r.x + r.w &&
+          coords.y >= r.y &&
+          coords.y <= r.y + r.h
+        ) {
+          selectMode.current = "moving";
+          dragOffset.current = { dx: coords.x - r.x, dy: coords.y - r.y };
+          setIsDrawing(true);
+          return;
+        }
+        // click outside selection: commit current selection, then start a new one
+        commitSelection();
+      }
+      selectMode.current = "selecting";
+      selectionRect.current = { x: coords.x, y: coords.y, w: 0, h: 0 };
+      selectionLayerId.current = activeLayer.id;
+      setStartPoint({
+        x: coords.x,
+        y: coords.y,
+        pressure: e.pressure,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        pointerType: e.pointerType,
+        timestamp: Date.now(),
+      });
+      setIsDrawing(true);
+      render();
+      return;
+    }
+
+    // ----- Bucket: fill active layer immediately -----
     if (selectTool === "bucket") {
-      const coords = getCanvasCoords(e);
       const x = Math.floor(coords.x);
       const y = Math.floor(coords.y);
       const a = Math.round(opacity * 255);
       const fillColor = hexToRgba(bucketColor, a);
       const tolerance = 100;
 
-      // snapshot BEFORE filling? We will save result AFTER fill (we already have initial in undoStack),
-      // but to be consistent we capture resulting state after fill via saveState()
       const start = Date.now();
       const { filledPixels, filledPercent } = scanlineFloodFill(
-        ctx.current,
+        activeLayer.ctx,
         x,
         y,
         fillColor,
         tolerance
       );
 
-      // save state after fill (push resulting image)
+      render();
       saveState();
 
       // register action (use prev length to compute order inside callback to avoid stale value)
@@ -386,6 +694,7 @@ function App() {
           id: actionId,
           order: prev.length + 1,
           action_type: "fill",
+          layer_id: activeLayer.id,
           color: bucketColor,
           opacity,
           point: { x, y },
@@ -400,17 +709,42 @@ function App() {
       return;
     }
 
-    // Drawing tools: begin action (we'll save resulting state on pointerUp)
+    // ----- Smudge: pick up initial brush sample -----
+    if (selectTool === "smudge") {
+      const size = Math.max(2, parseInt(brushSize));
+      const brush = document.createElement("canvas");
+      brush.width = size;
+      brush.height = size;
+      smudgeBrush.current = brush;
+      smudgePickup(activeLayer, coords.x, coords.y, size);
+      smudgeLast.current = { x: coords.x, y: coords.y };
+      setIsDrawing(true);
+      setStartTimestamp(Date.now());
+      setCurrentPoints([
+        {
+          x: coords.x,
+          y: coords.y,
+          pressure: e.pressure,
+          tiltX: e.tiltX,
+          tiltY: e.tiltY,
+          pointerType: e.pointerType,
+          timestamp: Date.now(),
+        },
+      ]);
+      return;
+    }
+
+    // ----- Drawing tools: begin action (state saved on pointerUp) -----
     setIsDrawing(true);
     ctx.current.beginPath();
-    snapShot.current = ctx.current.getImageData(
+    snapShot.current = activeLayer.ctx.getImageData(
       0,
       0,
-      canvas.current.width,
-      canvas.current.height
+      activeLayer.canvas.width,
+      activeLayer.canvas.height
     );
 
-    const { x, y } = getCanvasCoords(e);
+    const { x, y } = coords;
     const point: PointEvent = {
       x,
       y,
@@ -427,13 +761,35 @@ function App() {
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    if (!isDrawing || !ctx.current || !canvas.current || !snapShot.current)
-      return;
-
-    ctx.current.putImageData(snapShot.current, 0, 0);
-    ctx.current.globalAlpha = opacity;
+    if (!canvas.current) return;
 
     const { x, y } = getCanvasCoords(e);
+
+    // hover cursor for selection tool (runs even when not dragging)
+    if (selectTool === "select") {
+      let cur = "crosshair";
+      const r = selectionRect.current;
+      if (r && selectMode.current !== "none") {
+        const handle = hitTestHandle(x, y);
+        if (handle === "tl" || handle === "br") cur = "nwse-resize";
+        else if (handle === "tr" || handle === "bl") cur = "nesw-resize";
+        else if (
+          selectMode.current !== "selecting" &&
+          x >= r.x &&
+          x <= r.x + r.w &&
+          y >= r.y &&
+          y <= r.y + r.h
+        )
+          cur = "move";
+      }
+      if (cur !== hoverCursor) setHoverCursor(cur);
+    } else if (hoverCursor) {
+      setHoverCursor("");
+    }
+
+    if (!isDrawing || !ctx.current) return;
+    const activeLayer = getActiveLayer();
+    if (!activeLayer) return;
     const point: PointEvent = {
       x,
       y,
@@ -443,6 +799,70 @@ function App() {
       pointerType: e.pointerType,
       timestamp: Date.now(),
     };
+
+    // ----- Selection tool -----
+    if (selectTool === "select") {
+      if (selectMode.current === "selecting" && startPoint) {
+        selectionRect.current = {
+          x: Math.min(startPoint.x, x),
+          y: Math.min(startPoint.y, y),
+          w: Math.abs(x - startPoint.x),
+          h: Math.abs(y - startPoint.y),
+        };
+      } else if (selectMode.current === "moving" && selectionRect.current) {
+        const r = selectionRect.current;
+        selectionRect.current = {
+          x: x - dragOffset.current.dx,
+          y: y - dragOffset.current.dy,
+          w: r.w,
+          h: r.h,
+        };
+      } else if (selectMode.current === "resizing" && selectionRect.current) {
+        const r = selectionRect.current;
+        let left = r.x,
+          top = r.y,
+          right = r.x + r.w,
+          bottom = r.y + r.h;
+        const h = resizeHandle.current;
+        if (h === "tl" || h === "bl") left = x;
+        if (h === "tr" || h === "br") right = x;
+        if (h === "tl" || h === "tr") top = y;
+        if (h === "bl" || h === "br") bottom = y;
+        selectionRect.current = {
+          x: Math.min(left, right),
+          y: Math.min(top, bottom),
+          w: Math.max(1, Math.abs(right - left)),
+          h: Math.max(1, Math.abs(bottom - top)),
+        };
+      }
+      render();
+      return;
+    }
+
+    // ----- Smudge: incremental smear along path -----
+    if (selectTool === "smudge") {
+      const size = Math.max(2, parseInt(brushSize));
+      const last = smudgeLast.current!;
+      const dx = x - last.x;
+      const dy = y - last.y;
+      const dist = Math.hypot(dx, dy);
+      const step = Math.max(1, size / 4);
+      const steps = Math.max(1, Math.floor(dist / step));
+      for (let i = 1; i <= steps; i++) {
+        const sx = last.x + (dx * i) / steps;
+        const sy = last.y + (dy * i) / steps;
+        smudgeStep(activeLayer, sx, sy, size);
+      }
+      smudgeLast.current = { x, y };
+      setCurrentPoints((prev) => [...prev, point]);
+      render();
+      return;
+    }
+
+    // ----- Brush / Eraser / Shapes -----
+    if (!snapShot.current) return;
+    ctx.current.putImageData(snapShot.current, 0, 0);
+    ctx.current.globalAlpha = opacity;
 
     switch (selectTool) {
       case "brush":
@@ -462,6 +882,7 @@ function App() {
         break;
     }
 
+    render();
     setCurrentPoints((prev) => [...prev, point]);
   };
 
@@ -469,7 +890,72 @@ function App() {
     e.preventDefault();
     (e.target as HTMLCanvasElement).releasePointerCapture(e.pointerId);
     setIsDrawing(false);
-    if (!startPoint || !canvas.current || !ctx.current) return;
+    const activeLayer = getActiveLayer();
+    if (!canvas.current || !ctx.current || !activeLayer) return;
+
+    // ----- Selection tool -----
+    if (selectTool === "select") {
+      if (selectMode.current === "selecting") {
+        const r = selectionRect.current;
+        if (!r || r.w < 2 || r.h < 2) {
+          selectMode.current = "none";
+          selectionRect.current = null;
+          render();
+          return;
+        }
+        // capture pixels from active layer and clear them (floating selection)
+        const img = document.createElement("canvas");
+        img.width = Math.round(r.w);
+        img.height = Math.round(r.h);
+        img
+          .getContext("2d")!
+          .drawImage(activeLayer.canvas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+        selectionImage.current = img;
+        selectionPreSnapshot.current = activeLayer.ctx.getImageData(
+          0,
+          0,
+          activeLayer.canvas.width,
+          activeLayer.canvas.height
+        );
+        activeLayer.ctx.clearRect(r.x, r.y, r.w, r.h);
+        selectMode.current = "selected";
+        render();
+      } else if (
+        selectMode.current === "resizing" ||
+        selectMode.current === "moving"
+      ) {
+        selectMode.current = "selected";
+        resizeHandle.current = null;
+        render();
+      }
+      return;
+    }
+
+    // ----- Smudge -----
+    if (selectTool === "smudge") {
+      smudgeBrush.current = null;
+      smudgeLast.current = null;
+      const actionId = crypto.randomUUID();
+      setActions((prev) => [
+        ...prev,
+        {
+          id: actionId,
+          order: prev.length + 1,
+          action_type: "smudge",
+          layer_id: activeLayer.id,
+          line_width: parseInt(brushSize),
+          points: currentPoints,
+          timestamp_start: startTimestamp,
+          timestamp_end: Date.now(),
+        },
+      ]);
+      saveState();
+      setCurrentPoints([]);
+      setStartTimestamp(null);
+      return;
+    }
+
+    if (!startPoint) return;
 
     const { x: endX, y: endY } = getCanvasCoords(e);
     const endPoint: PointEvent = {
@@ -486,6 +972,7 @@ function App() {
 
     let shapeMeta: any = {
       order: actions.length + 1,
+      layer_id: activeLayer.id,
       action_type:
         selectTool === "brush"
           ? "drawLine"
@@ -551,7 +1038,7 @@ function App() {
   return (
     <>
       <div className="h-screen bg-[#F5F5F5] flex items-center">
-        <div className="toolbar w-[32%] lg:w-[20%] p-4 md:px-6 h-full bg-white">
+        <div className="toolbar w-[32%] lg:w-[20%] p-4 md:px-6 h-full bg-white overflow-y-auto">
           <ul className="list-none">
             {tools.map((tool, index) => (
               <li
@@ -582,7 +1069,7 @@ function App() {
           </ul>
 
           <div className="size mt-4">
-            {selectTool !== "eraser" && selectTool !== "bucket" && (
+            {!["eraser", "bucket", "select"].includes(selectTool) && (
               <>
                 <label className="block mb-2 text-gray-700 font-medium">
                   Brush Size: {brushSize}
@@ -630,7 +1117,7 @@ function App() {
             />
           </div>
 
-          {selectTool !== "eraser" && (
+          {!["eraser", "smudge", "select"].includes(selectTool) && (
             <div className="color-plate mt-4">
               <div className="flex justify-between gap-5 mb-4">
                 Current Color:
@@ -654,6 +1141,62 @@ function App() {
             </div>
           )}
 
+          {/* Layers panel */}
+          <div className="layers mt-5">
+            <div className="flex justify-between items-center mb-2">
+              <span className="text-gray-700 font-medium">Layers</span>
+              <button
+                className="px-2 py-1 text-sm rounded bg-[#764abc] text-white"
+                onClick={addLayer}
+              >
+                + Add
+              </button>
+            </div>
+            <ul className="list-none border border-solid border-gray-200 rounded max-h-40 overflow-y-auto">
+              {[...layers].reverse().map((layer) => {
+                const idx = layers.findIndex((l) => l.id === layer.id);
+                return (
+                  <li
+                    key={layer.id}
+                    className={`flex justify-between items-center px-2 py-1 cursor-pointer border-b border-solid border-gray-100 ${
+                      layer.id === activeLayerId
+                        ? "bg-[#ece3fa] text-[#764abc] font-bold"
+                        : "text-gray-600"
+                    }`}
+                    onClick={() => {
+                      commitSelection();
+                      setActiveLayerId(layer.id);
+                    }}
+                  >
+                    <span className="truncate">{layer.name}</span>
+                    <span className="flex gap-1">
+                      <button
+                        className="px-1 text-xs rounded bg-gray-200 text-black disabled:opacity-30"
+                        disabled={idx >= layers.length - 1}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          moveLayer(layer.id, 1);
+                        }}
+                      >
+                        ▲
+                      </button>
+                      <button
+                        className="px-1 text-xs rounded bg-gray-200 text-black disabled:opacity-30"
+                        disabled={idx <= 0}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          moveLayer(layer.id, -1);
+                        }}
+                      >
+                        ▼
+                      </button>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
           {/* Undo / Redo buttons */}
           <div className="mt-5 flex gap-2">
             <button
@@ -675,6 +1218,9 @@ function App() {
               className="px-4 py-3 my-2 rounded-lg bg-[#764abc] text-white border-[#764abc] border-2 border-solid"
               onClick={async () => {
                 if (!canvas.current) return;
+
+                commitSelection();
+                compositeLayers();
 
                 const zip = new JSZip();
 
@@ -744,7 +1290,11 @@ function App() {
             onPointerUp={onPointerUp}
             onPointerMove={onPointerMove}
             style={{
-              cursor: cursorStyle ? `url(${cursorStyle}) 0 32, auto` : "default",
+              cursor: hoverCursor
+                ? hoverCursor
+                : cursorStyle
+                  ? `url(${cursorStyle}) 0 32, auto`
+                  : "default",
             }}
           ></canvas>
         </div>

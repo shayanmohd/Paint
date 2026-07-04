@@ -28,6 +28,18 @@ export const tools = [
     icon: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
       <path d="M8 0L1 7h14L8 0zM1 8v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8H1zm10 3a1 1 0 1 1-2 0 1 1 0 0 1 2 0z"/>
     </svg>`
+  },
+  {
+    name: "Smudge",
+    icon: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <path d="M8 1c-2 3-5 5-5 9a5 5 0 0 0 10 0c0-4-3-6-5-9z"/>
+    </svg>`
+  },
+  {
+    name: "Select",
+    icon: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <path d="M1 1h4v1.5H2.5V5H1V1zm10 0h4v4h-1.5V2.5H11V1zM1 11h1.5v2.5H5V15H1v-4zm13.5 0H16v4h-4v-1.5h2.5V11z"/>
+    </svg>`
   }
 ];
 

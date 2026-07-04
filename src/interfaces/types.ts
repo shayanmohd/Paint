@@ -2,6 +2,14 @@ export interface Tool {
   name: string,
   icon: string
 }
+
+export interface Layer {
+  id: string;
+  name: string;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+}
+
 import type { PointerEvent } from "react";
 
 export interface PointEvent {

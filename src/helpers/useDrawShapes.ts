@@ -31,10 +31,13 @@ export const useDrawShapes = (ctx: any, color: any, startPoint: PointEvent | und
 
   const drawEraser = (e: PointEvent) => {
     if (!ctxInstance) return;
+    ctxInstance.save();
+    ctxInstance.globalCompositeOperation = "destination-out";
     ctxInstance.lineTo(e.x, e.y);
     ctxInstance.lineWidth = parseInt(range) + 10;
-    ctxInstance.strokeStyle = "#fff";
+    ctxInstance.strokeStyle = "rgba(0,0,0,1)";
     ctxInstance.stroke();
+    ctxInstance.restore();
   };
 
   const drawTriangle = (e: PointEvent) => {
